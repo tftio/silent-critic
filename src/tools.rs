@@ -65,7 +65,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use tftio_planner::model::{
-    Evaluator as PlannerEvaluator, FormatVersion, TaskId as PlannerTaskId, TaskStatus,
+    Criticality, Evaluator as PlannerEvaluator, FormatVersion, HiddenVerdictJudgment,
+    TaskId as PlannerTaskId, TaskStatus,
 };
 use tftio_planner::{Mutation, MutationRequest, TaskAction};
 
@@ -492,12 +493,11 @@ impl<'store> Tools<'store> {
         let criteria = judge_criteria_for_task(task);
         let input = JudgeInput::new(&task_id, &criteria, &facts, &checks);
 
-        let run_dir_root = judge_run_dir_root(&worktree);
-        let (disposition, rationale, verdicts, disagreements, outcomes) =
-            run_judge_panel(&input, judge_config, &run_dir_root)?;
+        let (rationale, verdicts, disagreements, outcomes) =
+            run_judge_panel(&input, judge_config, &judge_run_dir_root(&worktree))?;
 
         let mut visible_judgments = Vec::new();
-        let mut attention_required = !matches!(disposition, Disposition::Accept);
+        let mut attention_required = false;
         let mut judged_hidden_indices = Vec::new();
         for verdict in &verdicts {
             let hidden_index = route_verdict(
@@ -528,14 +528,13 @@ impl<'store> Tools<'store> {
         // or on the task's first hidden criterion if none were (still the
         // only home this material may have, so it stays inside
         // `hidden_criteria` rather than going unrecorded).
-        let rationale_recorded = record_run_rationale_as_hidden_evidence(
+        record_run_rationale_as_hidden_evidence(
             &ledger,
             &task_id,
             task,
             &rationale,
             &judged_hidden_indices,
-        );
-        rationale_recorded?;
+        )?;
 
         if let Some(residual) = &uncovered_scope {
             ledger.record_residual(&task_id, residual)?;
@@ -564,6 +563,8 @@ impl<'store> Tools<'store> {
             attention_required = true;
         }
 
+        let disposition = acceptance_disposition(task, &outcomes, &checks, attention_required);
+        attention_required = !matches!(disposition, Disposition::Accept);
         summarize_judge_run(&ledger, &task_id, disposition, &visible_judgments)?;
 
         Ok(json!({
@@ -932,7 +933,7 @@ fn run_one_automated_check(
     Ok(Some(result))
 }
 
-/// The canonical (first) outcome's disposition, rationale, and verdicts,
+/// The canonical (first) outcome's rationale and verdicts,
 /// any judge-disagreement residuals from a second provider, and every
 /// provider's own [`JudgeOutcome`] (one entry for a single-provider run,
 /// two for a dual-provider run) -- the latter is what lets a caller record
@@ -942,7 +943,6 @@ fn run_one_automated_check(
 /// type, factored out so its signature stays legible
 /// (`clippy::type_complexity`).
 type JudgePanelResult = (
-    Disposition,
     NonEmptyString,
     Vec<Verdict>,
     Vec<Residual>,
@@ -965,7 +965,6 @@ fn run_judge_panel(
             let sink = judge_raw_sink(run_dir_root, "a")?;
             let outcome = judge::judge_once(input, &provider, &sink, judge_config.retry_budget)?;
             Ok((
-                outcome.disposition,
                 outcome.rationale.clone(),
                 outcome.verdicts.clone(),
                 Vec::new(),
@@ -988,7 +987,6 @@ fn run_judge_panel(
                 judge_config.retry_budget,
             )?;
             Ok((
-                panel.first.disposition,
                 panel.first.rationale.clone(),
                 panel.first.verdicts.clone(),
                 panel.disagreements,
@@ -996,6 +994,93 @@ fn run_judge_panel(
             ))
         }
     }
+}
+
+fn acceptance_disposition(
+    task: &tftio_planner::model::OperatorTask,
+    outcomes: &[JudgeOutcome],
+    checks: &[CheckResult],
+    has_unresolved_items: bool,
+) -> Disposition {
+    let visible = task.acceptance_checks.iter().enumerate().map(|(index, _)| {
+        (
+            Criticality::Must,
+            panel_judgment(&visible_criterion_id(index), outcomes),
+        )
+    });
+    let mut automated_checks = checks.iter();
+    let hidden = task
+        .hidden_criteria
+        .iter()
+        .enumerate()
+        .map(|(index, criterion)| {
+            let judgment = match criterion.evaluator {
+                PlannerEvaluator::AgentEvaluated => {
+                    panel_judgment(&hidden_criterion_id(index), outcomes)
+                }
+                PlannerEvaluator::Automated => {
+                    automated_checks.next().map(|check| match check.outcome {
+                        CheckOutcome::Passed => Judgment::Pass,
+                        CheckOutcome::Failed(_) | CheckOutcome::TimedOut(_) => Judgment::Fail,
+                    })
+                }
+                PlannerEvaluator::HumanJudgment => match criterion.verdict {
+                    Some(HiddenVerdictJudgment::Pass) => Some(Judgment::Pass),
+                    Some(HiddenVerdictJudgment::Fail) => Some(Judgment::Fail),
+                    Some(HiddenVerdictJudgment::Undetermined) | None => None,
+                },
+            };
+            (criterion.criticality, judgment)
+        });
+    let expected_checks = task
+        .hidden_criteria
+        .iter()
+        .filter(|criterion| criterion.evaluator == PlannerEvaluator::Automated)
+        .count();
+    let initial = if has_unresolved_items || checks.len() != expected_checks {
+        Disposition::NeedsOperator
+    } else {
+        Disposition::Accept
+    };
+
+    visible
+        .chain(hidden)
+        .fold(initial, |disposition, (criticality, judgment)| {
+            let criterion = match (criticality, judgment) {
+                (_, Some(Judgment::Pass)) | (Criticality::Nice, Some(Judgment::Fail)) => {
+                    Disposition::Accept
+                }
+                (Criticality::Must, Some(Judgment::Fail)) => Disposition::Reject,
+                (Criticality::Should, Some(Judgment::Fail))
+                | (_, Some(Judgment::Undetermined { .. }) | None) => Disposition::NeedsOperator,
+            };
+            match (disposition, criterion) {
+                (Disposition::Reject, _) | (_, Disposition::Reject) => Disposition::Reject,
+                (Disposition::NeedsOperator, _) | (_, Disposition::NeedsOperator) => {
+                    Disposition::NeedsOperator
+                }
+                (Disposition::Accept, Disposition::Accept) => Disposition::Accept,
+            }
+        })
+}
+
+fn panel_judgment(id: &crate::model::CriterionId, outcomes: &[JudgeOutcome]) -> Option<Judgment> {
+    let first = outcomes
+        .first()?
+        .verdicts
+        .iter()
+        .find(|verdict| verdict.criterion_id() == id)?
+        .judgment();
+    // A disputed failure is not an established failure, regardless of provider order.
+    outcomes
+        .iter()
+        .all(|outcome| {
+            outcome
+                .verdicts
+                .iter()
+                .any(|verdict| verdict.criterion_id() == id && verdict.judgment() == first)
+        })
+        .then(|| first.clone())
 }
 
 /// Record judge-provenance evidence for every provider that judged a
@@ -1774,6 +1859,60 @@ mod tests {
             files: None,
             completion_evidence: None,
         })
+    }
+
+    #[test]
+    fn acceptance_needs_operator_when_a_panel_omits_a_visible_verdict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut task = dummy_operator_task()?;
+        task.acceptance_checks.push("required check".to_owned());
+        let missing = super::JudgeOutcome {
+            disposition: crate::model::Disposition::Accept,
+            rationale: NonEmptyString::new("model recommendation")?,
+            verdicts: Vec::new(),
+            provider_id: crate::provider::ProviderId::new("test"),
+            repairs: Vec::new(),
+        };
+        let passed = super::JudgeOutcome {
+            verdicts: vec![Verdict::new(
+                CriterionId::new("visible-0"),
+                crate::model::Judgment::Pass,
+                NonEmptyString::new("observed")?,
+            )],
+            ..missing.clone()
+        };
+        for panel in [
+            Vec::new(),
+            vec![missing.clone()],
+            vec![passed.clone(), missing.clone()],
+            vec![missing, passed],
+        ] {
+            assert_eq!(
+                crate::model::Disposition::NeedsOperator,
+                super::acceptance_disposition(&task, &panel, &[], false),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acceptance_needs_operator_when_an_automated_result_is_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plan = tftio_planner::parse_markdown(crate::test_support::SENTINEL_PLAN)?;
+        let mut task = plan
+            .tasks
+            .into_iter()
+            .find(|task| task.id.as_str() == "T002")
+            .ok_or("fixture lost T002")?;
+        task.acceptance_checks.clear();
+        task.hidden_criteria
+            .retain(|criterion| criterion.evaluator == super::PlannerEvaluator::Automated);
+        assert!(!task.hidden_criteria.is_empty());
+        assert_eq!(
+            crate::model::Disposition::NeedsOperator,
+            super::acceptance_disposition(&task, &[], &[], false),
+        );
+        Ok(())
     }
 
     fn dummy_ledger_parts() -> (Store, PathBuf, String) {

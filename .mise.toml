@@ -24,11 +24,16 @@ lockfile = true
 # path is read-only with respect to mise.lock and Cargo.lock, so a dependency
 # moves when someone runs this and at no other time.
 [tasks.update]
-description = "Move every pinned dependency: mise tools, cargo crates, prek hooks"
+description = "Refresh pinned dependencies, or one Cargo package"
+usage = 'flag "--cargo-package <package>" help="Update one Cargo package without changing tool or hook pins"'
 # rust-toolchain.toml is regenerated here, inline rather than as its own task, so
 # that `update` remains the only task in this file that writes a pinned artifact.
 # It is derived from the `rust` entry above and never hand-written (RS-001).
 run = '''
+if [ -n "${usage_cargo_package:-}" ]; then
+  cargo update --package "$usage_cargo_package"
+  exit 0
+fi
 mise upgrade --bump --yes
 mise lock
 cargo update
