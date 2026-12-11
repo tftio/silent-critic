@@ -63,6 +63,14 @@ mise run update       # mise tools, cargo crates, prek hooks
 mise run check:locks  # read-only; fails if a lockfile is stale
 ```
 
+For a targeted Cargo dependency fix without upgrading tools or hooks:
+
+```sh
+mise run update --cargo-package serde_json
+```
+
+Cargo also updates dependencies that must move with the selected package.
+
 The generated Rust gate includes formatting, TOML formatting, shell linting,
 spelling, clippy, nextest, docs, unused-dependency detection, advisory audit,
 license/source policy, package contents, and line coverage (see the RS-007
