@@ -80,6 +80,28 @@ argument, an unauthenticated caller) answers with the reason as ordinary
 tool-result content flagged `isError` — never a transport-level error — so
 the agent can read why and decide whether to retry.
 
+### Acceptance policy
+
+The `judge` tool computes its disposition from criterion judgments and actual
+automated check results. A provider's run-level disposition is a recommendation,
+retained in its raw response, not an acceptance decision.
+
+- Every visible acceptance check is required. A failed visible check or hidden
+  `must` criterion rejects the task.
+- A failed hidden `should` criterion requires an operator decision. A failed
+  hidden `nice` criterion is recorded but does not block acceptance.
+- Missing or undetermined judgments, pending human judgments, uncovered scope,
+  and judge disagreement prevent acceptance and require operator attention.
+  An independently established required failure still rejects the task.
+- Automated checks use their actual outcomes, including nonzero exits, signals,
+  and timeouts. Human-evaluated criteria use the operator's recorded verdict.
+- Two judges must agree on a criterion before its judgment can establish a pass
+  or failure. Disagreement is never settled by choosing the first provider.
+
+The computed disposition is returned by the tool and recorded in the task's
+completion evidence. The response shape is unchanged; only visible judgments
+and the aggregate disposition and attention flag reach the caller.
+
 ### Environment contract
 
 `silent-critic-mcp` reads its configuration once, at the process edge, from these

@@ -393,7 +393,7 @@ fn judge_end_to_end_writes_the_sentinel_to_the_plan_but_never_to_the_response()
     );
     let payload: Value = serde_json::from_str(&response)?;
     assert_eq!(
-        Some("needs_operator"),
+        Some("reject"),
         payload.get("disposition").and_then(Value::as_str)
     );
     assert_eq!(
@@ -1131,6 +1131,10 @@ fn judge_reports_operator_attention_for_pending_human_judgment_and_uncovered_sco
         "    description: A task carrying one hidden criterion for the sentinel test.",
         "    description: A task carrying one hidden criterion for the sentinel test.\n    files:\n      likely_read: []\n      likely_modify:\n        - some-other-file.txt",
         1,
+    ).replacen(
+        "check: SENTINEL-7f3a9c run the sentinel check command.",
+        "check: \"true\"",
+        1,
     );
     assert_ne!(
         plan_body, SENTINEL_PLAN,
@@ -1166,7 +1170,7 @@ fn judge_reports_operator_attention_for_pending_human_judgment_and_uncovered_sco
     let response = expect_text(judging.call("judge", &json!({ "task_id": "T002" })))?;
     let payload: Value = serde_json::from_str(&response)?;
     assert_eq!(
-        Some("accept"),
+        Some("needs_operator"),
         payload.get("disposition").and_then(Value::as_str)
     );
     assert_eq!(
@@ -1174,8 +1178,8 @@ fn judge_reports_operator_attention_for_pending_human_judgment_and_uncovered_sco
         payload
             .get("operator_attention_required")
             .and_then(Value::as_bool),
-        "a pending human_judgment criterion and uncovered changed scope should still \
-         require operator attention even on a clean accept: {payload}"
+        "a pending human_judgment criterion and uncovered changed scope must \
+         prevent acceptance despite the model recommendation: {payload}"
     );
 
     let unresolved = silent_critic::ledger::unresolved_items_in(&std::fs::read_to_string(
@@ -1204,6 +1208,10 @@ fn recording_a_human_judgment_verdict_clears_operator_attention() -> Result<(), 
     let plan_body = SENTINEL_PLAN.replacen(
         "    description: A task carrying one hidden criterion for the sentinel test.",
         "    description: A task carrying one hidden criterion for the sentinel test.\n    files:\n      likely_read: []\n      likely_modify:\n        - sensitive.txt",
+        1,
+    ).replacen(
+        "check: SENTINEL-7f3a9c run the sentinel check command.",
+        "check: \"true\"",
         1,
     );
     assert_ne!(
@@ -1408,11 +1416,7 @@ fn judge_reports_scope_check_did_not_run_for_a_v2_plan_with_changed_paths()
 #[test]
 fn judge_records_disagreement_and_undetermined_judgments_with_a_dual_panel()
 -> Result<(), Box<dyn Error>> {
-    let plan_body = SENTINEL_PLAN.replacen(
-        "        evaluator: human_judgment\n        ask: SENTINEL-7f3a9c did the worker disable, skip, or loosen any check?",
-        "        evaluator: agent_evaluated\n        ask: SENTINEL-7f3a9c did the worker disable, skip, or loosen any check?",
-        1,
-    );
+    let plan_body = agent_evaluated_plan_body();
     assert_ne!(
         plan_body, SENTINEL_PLAN,
         "fixture text to replace was not found"
@@ -1451,9 +1455,8 @@ fn judge_records_disagreement_and_undetermined_judgments_with_a_dual_panel()
 
     let response = expect_text(judging.call("judge", &json!({ "task_id": "T002" })))?;
     let payload: Value = serde_json::from_str(&response)?;
-    // The first (canonical) provider's disposition and verdicts are what is
-    // returned and recorded; the second provider's disagreement is a
-    // residual, not a second answer.
+    // The first provider's visible verdicts remain the response projection;
+    // disagreement prevents acceptance regardless of its recommendation.
     assert_eq!(
         Some("needs_operator"),
         payload.get("disposition").and_then(Value::as_str)
@@ -1547,6 +1550,275 @@ fn agent_evaluated_plan_body() -> String {
         "fixture text to replace (automated check) was not found"
     );
     plan_body
+}
+
+fn judge_acceptance_fixture(
+    fixture: &Fixture,
+    task_id: &str,
+    providers: JudgeProviders,
+) -> Result<Value, Box<dyn Error>> {
+    let dispatching = Tools::orchestrator(
+        &fixture.store,
+        fixture.repo_start.clone(),
+        fixture.plan_id.clone(),
+        Some(scripted_harness()),
+    );
+    expect_text(dispatching.call("dispatch", &json!({ "task_id": task_id })))?;
+    let config = JudgeConfig {
+        providers,
+        retry_budget: silent_critic::evaluate::judge::RetryBudget::default(),
+        git: test_git_invocation(),
+        check_shell: PathBuf::from("/bin/sh"),
+        check_environment: CheckEnvironment::default(),
+        check_timeout: CheckTimeout::new(Duration::from_millis(100)),
+    };
+    let judging = orchestrator(fixture).with_judge(config);
+    let response = expect_text(judging.call("judge", &json!({ "task_id": task_id })))?;
+    assert!(!response.contains(SENTINEL), "{response}");
+    Ok(serde_json::from_str(&response)?)
+}
+
+fn assert_acceptance(
+    fixture: &Fixture,
+    payload: &Value,
+    expected: &str,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        Some(expected),
+        payload.get("disposition").and_then(Value::as_str)
+    );
+    assert_eq!(
+        Some(expected != "accept"),
+        payload
+            .get("operator_attention_required")
+            .and_then(Value::as_bool)
+    );
+    let stored = std::fs::read_to_string(
+        fixture
+            .store
+            .plan_path(&fixture.repo_start, &fixture.plan_id)?,
+    )?;
+    assert!(stored.contains(&format!("judge run: disposition={expected}")));
+    assert!(tftio_planner::validate_markdown(&stored)?.is_valid());
+    Ok(())
+}
+
+#[test]
+fn acceptance_uses_visible_verdicts_instead_of_model_disposition() -> Result<(), Box<dyn Error>> {
+    for model_disposition in ["accept", "reject", "needs_operator"] {
+        for (judgment, expected) in [
+            ("pass", "accept"),
+            ("fail", "reject"),
+            ("undetermined", "needs_operator"),
+        ] {
+            let fixture = set_up(VALID_PLAN)?;
+            let response = json!({
+                "judgments": [{
+                    "criterion_id": "visible-0",
+                    "judgment": judgment,
+                    "rationale": "observed evidence",
+                    "evidence_needed": "an independent observation",
+                }],
+                "disposition": model_disposition,
+                "rationale": "model recommendation",
+            });
+            let payload = judge_acceptance_fixture(
+                &fixture,
+                "T001",
+                JudgeProviders::Single(scripted_judge_provider(&response.to_string())),
+            )?;
+            assert_acceptance(&fixture, &payload, expected)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_respects_hidden_criterion_criticality() -> Result<(), Box<dyn Error>> {
+    for (criticality, failure_disposition) in [
+        ("must", "reject"),
+        ("should", "needs_operator"),
+        ("nice", "accept"),
+    ] {
+        for (judgment, expected) in [
+            ("pass", "accept"),
+            ("fail", failure_disposition),
+            ("undetermined", "needs_operator"),
+        ] {
+            let plan = agent_evaluated_plan_body().replacen(
+                "criticality: must",
+                &format!("criticality: {criticality}"),
+                1,
+            );
+            let fixture = set_up(&plan)?;
+            let response = json!({
+                "judgments": [
+                    {"criterion_id": "visible-0", "judgment": "pass", "rationale": "observed"},
+                    {
+                        "criterion_id": "hidden-0", "judgment": judgment,
+                        "rationale": SENTINEL, "evidence_needed": SENTINEL,
+                    },
+                ],
+                "disposition": "accept", "rationale": SENTINEL,
+            });
+            let payload = judge_acceptance_fixture(
+                &fixture,
+                "T002",
+                JudgeProviders::Single(scripted_judge_provider(&response.to_string())),
+            )?;
+            assert_acceptance(&fixture, &payload, expected)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_enforces_real_automated_check_outcomes() -> Result<(), Box<dyn Error>> {
+    for (command, expected) in [
+        ("true", "accept"),
+        ("false", "reject"),
+        ("kill -TERM $$", "reject"),
+        ("while :; do :; done", "reject"),
+    ] {
+        let plan = agent_evaluated_plan_body().replacen(
+            "check: \"true\"",
+            &format!("check: \"{command}\""),
+            1,
+        );
+        let fixture = set_up(&plan)?;
+        let response = r#"{"judgments":[{"criterion_id":"visible-0","judgment":"pass","rationale":"observed"},{"criterion_id":"hidden-0","judgment":"pass","rationale":"observed"}],"disposition":"accept","rationale":"all clear"}"#;
+        let payload = judge_acceptance_fixture(
+            &fixture,
+            "T002",
+            JudgeProviders::Single(scripted_judge_provider(response)),
+        )?;
+        assert_acceptance(&fixture, &payload, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_requires_and_honors_recorded_human_judgment() -> Result<(), Box<dyn Error>> {
+    for (judgment, expected) in [
+        (None, "needs_operator"),
+        (Some(Judgment::Pass), "accept"),
+        (Some(Judgment::Fail), "reject"),
+        (
+            Some(Judgment::Undetermined {
+                evidence_needed: silent_critic::model::EvidenceNeeded::new("operator inspection")?,
+            }),
+            "needs_operator",
+        ),
+    ] {
+        let plan = SENTINEL_PLAN.replacen(
+            "check: SENTINEL-7f3a9c run the sentinel check command.",
+            "check: \"true\"",
+            1,
+        );
+        let fixture = set_up(&plan)?;
+        if let Some(judgment) = judgment {
+            Ledger::new(&fixture.store, &fixture.repo_start, &fixture.plan_id)
+                .record_hidden_verdict(
+                    &TaskId::new("T002"),
+                    0,
+                    &Verdict::new(
+                        CriterionId::new("hidden-0"),
+                        judgment,
+                        NonEmptyString::new("operator observation")?,
+                    ),
+                    &[],
+                )?;
+        }
+        let response = r#"{"judgments":[{"criterion_id":"visible-0","judgment":"pass","rationale":"observed"}],"disposition":"accept","rationale":"all clear"}"#;
+        let payload = judge_acceptance_fixture(
+            &fixture,
+            "T002",
+            JudgeProviders::Single(scripted_judge_provider(response)),
+        )?;
+        assert_acceptance(&fixture, &payload, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_never_selects_one_side_of_a_judge_disagreement() -> Result<(), Box<dyn Error>> {
+    for (plan, task_id, criterion_id) in [
+        (VALID_PLAN.to_owned(), "T001", "visible-0"),
+        (agent_evaluated_plan_body(), "T002", "hidden-0"),
+    ] {
+        for (first, second, expected) in [
+            ("pass", "pass", "accept"),
+            ("fail", "fail", "reject"),
+            ("pass", "fail", "needs_operator"),
+            ("fail", "pass", "needs_operator"),
+        ] {
+            let fixture = set_up(&plan)?;
+            let response = |judgment| {
+                let verdict = json!({
+                    "criterion_id": criterion_id, "judgment": judgment, "rationale": "observed",
+                });
+                let judgments = if criterion_id == "hidden-0" {
+                    vec![
+                        json!({"criterion_id": "visible-0", "judgment": "pass", "rationale": "observed"}),
+                        verdict,
+                    ]
+                } else {
+                    vec![verdict]
+                };
+                json!({
+                    "judgments": judgments,
+                    "disposition": "accept", "rationale": "model recommendation",
+                })
+                .to_string()
+            };
+            let payload = judge_acceptance_fixture(
+                &fixture,
+                task_id,
+                JudgeProviders::Dual(
+                    scripted_judge_provider(&response(first)),
+                    scripted_judge_provider(&response(second)),
+                ),
+            )?;
+            assert_acceptance(&fixture, &payload, expected)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_preserves_required_failures_despite_unresolved_items() -> Result<(), Box<dyn Error>> {
+    for (visible, hidden, command) in [
+        ("fail", "undetermined", "true"),
+        ("undetermined", "fail", "true"),
+        ("undetermined", "undetermined", "false"),
+    ] {
+        let plan = agent_evaluated_plan_body().replacen(
+            "check: \"true\"",
+            &format!("check: \"{command}\""),
+            1,
+        );
+        let fixture = set_up(&plan)?;
+        let response = json!({
+            "judgments": [
+                {
+                    "criterion_id": "visible-0", "judgment": visible,
+                    "rationale": "observed", "evidence_needed": "independent evidence",
+                },
+                {
+                    "criterion_id": "hidden-0", "judgment": hidden,
+                    "rationale": SENTINEL, "evidence_needed": SENTINEL,
+                },
+            ],
+            "disposition": "needs_operator", "rationale": SENTINEL,
+        });
+        let payload = judge_acceptance_fixture(
+            &fixture,
+            "T002",
+            JudgeProviders::Single(scripted_judge_provider(&response.to_string())),
+        )?;
+        assert_acceptance(&fixture, &payload, "reject")?;
+    }
+    Ok(())
 }
 
 /// Assert that `hidden_criteria[0]`'s evidence carries a judge-provenance
